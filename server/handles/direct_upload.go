@@ -5,6 +5,8 @@ import (
 	"mime"
 	"net/url"
 	stdpath "path"
+	"regexp"
+	"strings"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
@@ -17,6 +19,7 @@ import (
 )
 
 type FsGetDirectUploadInfoReq struct {
+	model.PostUploadRequest
 	Path        string `json:"path" form:"path"`
 	FileName    string `json:"file_name" form:"file_name"`
 	FileSize    int64  `json:"file_size" form:"file_size"`
@@ -32,6 +35,14 @@ func FsGetDirectUploadInfo(c *gin.Context) {
 		common.ErrorResp(c, err, 400)
 		return
 	}
+	post := req.Tool == "115Post"
+	if post {
+		hash := regexp.MustCompile(`^[a-fA-F0-9]{40}$`)
+		if req.FileSize < 1 || req.FileSize > model.PostUploadMaxSize || req.FileName == "" || req.FileName == "." || req.FileName == ".." || strings.ContainsAny(req.FileName, "/\\\x00") || !hash.MatchString(req.SHA1) || !hash.MatchString(req.PreSHA1) || (req.Stage != "prepare" && req.Stage != "init" && req.Stage != "challenge" && req.Stage != "status" && req.Stage != "cancel") {
+			common.ErrorStrResp(c, "invalid 115 direct upload metadata (maximum 64 MiB)", 400)
+			return
+		}
+	}
 	// Decode path
 	path, err := url.PathUnescape(req.Path)
 	if err != nil {
@@ -39,7 +50,11 @@ func FsGetDirectUploadInfo(c *gin.Context) {
 		return
 	}
 	// Get user and join path
-	user := c.Request.Context().Value(conf.UserKey).(*model.User)
+	user, ok := c.Request.Context().Value(conf.UserKey).(*model.User)
+	if !ok || user == nil || (post && (user.ID == 0 || user.IsGuest() || user.Disabled)) {
+		common.ErrorStrResp(c, "authentication required", 403)
+		return
+	}
 	path, err = user.JoinPath(path)
 	if err != nil {
 		common.ErrorResp(c, err, 403)
@@ -83,7 +98,7 @@ func FsGetDirectUploadInfo(c *gin.Context) {
 		return
 	}
 	overwrite := c.GetHeader("Overwrite") != "false"
-	if !overwrite {
+	if !overwrite && !post {
 		res, err := fs.Get(c.Request.Context(), dstPath, &fs.GetArgs{NoLog: true})
 		if err != nil && !errs.IsObjectNotFound(err) {
 			common.ErrorResp(c, err, 500)
@@ -101,8 +116,17 @@ func FsGetDirectUploadInfo(c *gin.Context) {
 		}
 	}
 	ctx := context.WithValue(c, conf.DirectUploadContentTypeKey, req.ContentType)
+	if post {
+		ctx = context.WithValue(c.Request.Context(), conf.DirectUploadContentTypeKey, req.ContentType)
+		req.PostUploadRequest.Path = path
+		ctx = context.WithValue(ctx, model.PostUploadContextKey, req.PostUploadRequest)
+	}
 	directUploadInfo, err := fs.GetDirectUploadInfo(ctx, req.Tool, path, req.FileName, req.FileSize, overwrite)
 	if err != nil {
+		if post {
+			common.ErrorStrResp(c, "115 direct upload refused; verify session, destination, permissions and file identity before retrying", 400)
+			return
+		}
 		if !overwrite && errs.IsObjectAlreadyExists(err) {
 			common.ErrorStrResp(c, "file exists", 403)
 			return

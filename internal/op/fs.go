@@ -803,6 +803,34 @@ func GetDirectUploadInfo(ctx context.Context, tool string, storage driver.Driver
 	}
 	dstDirPath = utils.FixAndCleanPath(dstDirPath)
 	dstPath := stdpath.Join(dstDirPath, dstName)
+	if tool == "115Post" {
+		supported := false
+		for _, available := range du.GetDirectUploadTools() {
+			if available == tool {
+				supported = true
+			}
+		}
+		if !supported {
+			return nil, errs.NotSupport
+		}
+		// No mkdir, overwrite or deletion. Driver listing is uncached and locked.
+		if storage.Config().NoUpload {
+			return nil, errs.UploadNotSupported
+		}
+		Cache.DeleteDirectory(storage, stdpath.Dir(dstDirPath))
+		dstDir, err := GetUnwrap(ctx, storage, dstDirPath)
+		if err != nil {
+			return nil, errors.New("115 direct destination unavailable")
+		}
+		info, err := du.GetDirectUploadInfo(ctx, tool, dstDir, dstName, fileSize)
+		if err != nil {
+			return nil, errors.New("115 direct control refused; confirm registration before retrying")
+		}
+		if state, ok := info.(*model.PostUploadInfo); ok && state.Stage == "confirmed" {
+			Cache.DeleteDirectory(storage, dstDirPath)
+		}
+		return info, nil
+	}
 	var err error
 	if !overwrite {
 		_, err = Get(ctx, storage, dstPath)

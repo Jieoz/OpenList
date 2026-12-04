@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	sdk "github.com/OpenListTeam/115-sdk-go"
@@ -27,9 +28,11 @@ import (
 type Open115 struct {
 	model.Storage
 	Addition
-	client     *sdk.Client
-	limiter    *rate.Limiter
-	parentPath string
+	client       *sdk.Client
+	limiter      *rate.Limiter
+	parentPath   string
+	postMu       sync.Mutex
+	postSessions map[string]*postSession
 }
 
 func (d *Open115) Config() driver.Config {
