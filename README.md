@@ -16,6 +16,8 @@ COPY --chmod=755 openlist-115-post-v2.1 /opt/openlist/openlist
 
 用 release 资产里的 `openlist-115-post-v2.1`（sha256 `067ceab0…9b9d2`，202764785 字节）build 后替换 compose 里的镜像即可；数据与配置完全兼容，回滚只需换回原镜像。
 
+> **自行构建前端须知**：仓库内 `src/lang/` 只带英文源文件，其余语言由 Crowdin 管理并在构建时拉取。直接 `pnpm build` 会得到**只有英文**的 dist（v2.1 交付曾踩此坑，v2.2 已修复）。无 Crowdin 凭据时，按上游 `build.sh` 的回退路径从 OpenList-Frontend release 下载 `i18n.tar.gz` 解压到 `src/lang/`，再跑 `node ./scripts/i18n.mjs` 后构建，即可得到含 zh-CN 在内的全部语言。
+
 ## 如何判断上传是否走了直连
 
 1. **浏览器 DevTools（最直接）**：上传时打开 F12 → Network，观察大体积请求的目标域名——
