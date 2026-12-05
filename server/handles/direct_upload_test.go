@@ -151,13 +151,17 @@ func TestPostRouteMetadataAndPermissions(t *testing.T) {
 	}
 	user.Permission = 8
 	before := d.calls
-	for _, p := range []map[string]any{{"file_size": 67108865}, {"file_size": -1}, {"file_name": "../bad"}, {"file_name": "a/b"}, {"path": "/missing"}, {"stage": "evil"}, {"sha1": "BAD"}} {
+	for _, p := range []map[string]any{{"file_size": 4294967297}, {"file_size": -1}, {"file_name": "../bad"}, {"file_name": "a/b"}, {"path": "/missing"}, {"stage": "evil"}, {"sha1": "BAD"}} {
 		if out := postRoute(t, router, p); out["code"] == float64(200) {
 			t.Fatalf("accepted invalid input: %v", p)
 		}
 	}
 	if d.calls != before {
 		t.Fatal("invalid request reached driver")
+	}
+	// The exact cap must pass validation and reach the driver.
+	if out := postRoute(t, router, map[string]any{"file_size": 4294967296}); out["code"] != float64(200) {
+		t.Fatalf("rejected 4 GiB boundary: %v", out)
 	}
 	if _, err := os.Stat(filepath.Join(root, "missing")); !os.IsNotExist(err) {
 		t.Fatal("POST control created missing directory")

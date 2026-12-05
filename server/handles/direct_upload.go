@@ -39,7 +39,7 @@ func FsGetDirectUploadInfo(c *gin.Context) {
 	if post {
 		hash := regexp.MustCompile(`^[a-fA-F0-9]{40}$`)
 		if req.FileSize < 1 || req.FileSize > model.PostUploadMaxSize || req.FileName == "" || req.FileName == "." || req.FileName == ".." || strings.ContainsAny(req.FileName, "/\\\x00") || !hash.MatchString(req.SHA1) || !hash.MatchString(req.PreSHA1) || (req.Stage != "prepare" && req.Stage != "init" && req.Stage != "challenge" && req.Stage != "status" && req.Stage != "cancel") {
-			common.ErrorStrResp(c, "invalid 115 direct upload metadata (maximum 64 MiB)", 400)
+			common.ErrorStrResp(c, "invalid 115 direct upload metadata (maximum 4 GiB)", 400)
 			return
 		}
 	}

@@ -1,20 +1,26 @@
-# 115 浏览器直传分支（115-direct-v2.1）
+# 115 浏览器直传分支（115-direct）
 
 > 本分支在 OpenList 上游 v4.2.10 基础上为 **115 Open 驱动**增加浏览器直传：文件字节从用户浏览器 **直传 115 的阿里云 OSS**（`https://<bucket>.oss-<region>.aliyuncs.com/`），OpenList 服务器只承担控制面（hash 校验 / prepare / init / 完成确认，每个文件仅几 KB）。
 
-- 分支：`115-direct-v2.1` ｜ tag：`v4.2.10-115-post-candidate-v2.1`
-- 发布：[v4.2.10-115-post-candidate-v2.1](https://github.com/Jieoz/OpenList/releases/tag/v4.2.10-115-post-candidate-v2.1)（含 linux/amd64 完整二进制，前端已内嵌）
-- 配套前端：[Jieoz/OpenList-Frontend](https://github.com/Jieoz/OpenList-Frontend) 同名分支/tag（`post.ts` 以 `redirect:"error"` 发起跨源 `no-cors` POST，修复 opaque redirect 校验失败）
+- 分支：`115-direct-v2.1`（默认）｜ 当前 tag：`v4.2.10-115-post-candidate-v2.3`
+- 发布：[Releases](https://github.com/Jieoz/OpenList/releases)（GitHub Actions 云编译，全平台矩阵资产自动挂载）
+- 配套前端：[Jieoz/OpenList-Frontend](https://github.com/Jieoz/OpenList-Frontend) 同名分支/tag
 - 后端改动：`drivers/115_open/direct.go`（直传会话：prepare/init + POST policy 签名、endpoint/bucket 白名单校验）、`server/handles/direct_upload.go`（POST 参数下发）、`internal/op/fs.go`（挂载点接线）+ 全套 fixture 测试
+
+## 尺寸边界（重要）
+
+- **单文件 1 字节 ~ 4 GiB**：走浏览器直传（一次性 POST）。阿里云 OSS PostObject 单对象硬上限 5 GiB，本站取 4 GiB 留安全余量。
+- **> 4 GiB**：直传不可用。**不做静默代理回退**（不会把大文件悄悄转为服务器中转），UI 会明确提示改用 115 官方客户端。
+- 前端超时 60 分钟（≥1.2 MB/s 持续上行可传满 4 GiB）；超时/中断后由确认阶段向 115 核实真实状态，不凭空报失败。
 
 ## 部署（Docker 官方镜像替换二进制）
 
 ```dockerfile
 FROM openlistteam/openlist:<你的版本>
-COPY --chmod=755 openlist-115-post-v2.1 /opt/openlist/openlist
+COPY --chmod=755 openlist-linux-amd64.tar.gz解出的openlist /opt/openlist/openlist
 ```
 
-用 release 资产里的 `openlist-115-post-v2.1`（sha256 `067ceab0…9b9d2`，202764785 字节）build 后替换 compose 里的镜像即可；数据与配置完全兼容，回滚只需换回原镜像。
+用 release 资产（云编译产物，见 md5 校验文件）build 后替换 compose 里的镜像即可；数据与配置完全兼容，回滚只需换回原镜像。
 
 > **自行构建前端须知**：仓库内 `src/lang/` 只带英文源文件，其余语言由 Crowdin 管理并在构建时拉取。直接 `pnpm build` 会得到**只有英文**的 dist（v2.1 交付曾踩此坑，v2.2 已修复）。无 Crowdin 凭据时，按上游 `build.sh` 的回退路径从 OpenList-Frontend release 下载 `i18n.tar.gz` 解压到 `src/lang/`，再跑 `node ./scripts/i18n.mjs` 后构建，即可得到含 zh-CN 在内的全部语言。
 

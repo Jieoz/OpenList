@@ -13,7 +13,10 @@ type postUploadContextKey struct{}
 
 var PostUploadContextKey = postUploadContextKey{}
 
-const PostUploadMaxSize int64 = 67108864
+// PostUploadMaxSize caps browser direct POST uploads. Aliyun OSS PostObject
+// allows up to 5 GiB per object; we keep a 1 GiB safety margin for policy and
+// transport variance. Larger files must use the 115 official client.
+const PostUploadMaxSize int64 = 4294967296
 
 type PostUploadInfo struct {
 	Stage     string            `json:"stage"`
