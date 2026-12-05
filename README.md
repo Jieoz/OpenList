@@ -1,3 +1,35 @@
+# 115 浏览器直传分支（115-direct-v2.1）
+
+> 本分支在 OpenList 上游 v4.2.10 基础上为 **115 Open 驱动**增加浏览器直传：文件字节从用户浏览器 **直传 115 的阿里云 OSS**（`https://<bucket>.oss-<region>.aliyuncs.com/`），OpenList 服务器只承担控制面（hash 校验 / prepare / init / 完成确认，每个文件仅几 KB）。
+
+- 分支：`115-direct-v2.1` ｜ tag：`v4.2.10-115-post-candidate-v2.1`
+- 发布：[v4.2.10-115-post-candidate-v2.1](https://github.com/Jieoz/OpenList/releases/tag/v4.2.10-115-post-candidate-v2.1)（含 linux/amd64 完整二进制，前端已内嵌）
+- 配套前端：[Jieoz/OpenList-Frontend](https://github.com/Jieoz/OpenList-Frontend) 同名分支/tag（`post.ts` 以 `redirect:"error"` 发起跨源 `no-cors` POST，修复 opaque redirect 校验失败）
+- 后端改动：`drivers/115_open/direct.go`（直传会话：prepare/init + POST policy 签名、endpoint/bucket 白名单校验）、`server/handles/direct_upload.go`（POST 参数下发）、`internal/op/fs.go`（挂载点接线）+ 全套 fixture 测试
+
+## 部署（Docker 官方镜像替换二进制）
+
+```dockerfile
+FROM openlistteam/openlist:<你的版本>
+COPY --chmod=755 openlist-115-post-v2.1 /opt/openlist/openlist
+```
+
+用 release 资产里的 `openlist-115-post-v2.1`（sha256 `067ceab0…9b9d2`，202764785 字节）build 后替换 compose 里的镜像即可；数据与配置完全兼容，回滚只需换回原镜像。
+
+## 如何判断上传是否走了直连
+
+1. **浏览器 DevTools（最直接）**：上传时打开 F12 → Network，观察大体积请求的目标域名——
+   - 直传：一个 POST 发往 `<bucket>.oss-<region>.aliyuncs.com`（阿里云 OSS），体积≈文件大小；
+   - 中转：POST 发往你自己的站点域名（`/api/fs/*`）。
+2. **服务器侧流量**：上传期间服务器网卡只有几 KB 控制面流量（`iftop`/`nethogs` 或容器 `docker stats --no-stream` 的 NET I/O）。
+3. **体感**：上传带宽不再受服务器入口带宽限制。
+
+## 验收记录
+
+2026-12-05 真实全链验收通过：真实 UI 登录 → hash worker → prepare/init → 浏览器跨源 OSS POST → 115 精确回读（name/size/SHA1 一致）→ 独立下载逐字节一致（1MiB 与 64MiB 双文件）。
+
+---
+
 <div align="center">
   <img src="https://raw.githubusercontent.com/OpenListTeam/Logo/main/logo.svg" width="128" height="128" alt="logo" />
 
