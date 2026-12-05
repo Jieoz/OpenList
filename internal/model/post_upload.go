@@ -22,6 +22,7 @@ type PostUploadInfo struct {
 	Stage     string            `json:"stage"`
 	Session   string            `json:"session"`
 	Expires   int64             `json:"expires"`
+	Deadline  int64             `json:"deadline,omitempty"`
 	UploadURL string            `json:"upload_url,omitempty"`
 	Fields    map[string]string `json:"fields,omitempty"`
 	Range     []int64           `json:"range,omitempty"`

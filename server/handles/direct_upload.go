@@ -38,7 +38,7 @@ func FsGetDirectUploadInfo(c *gin.Context) {
 	post := req.Tool == "115Post"
 	if post {
 		hash := regexp.MustCompile(`^[a-fA-F0-9]{40}$`)
-		if req.FileSize < 1 || req.FileSize > model.PostUploadMaxSize || req.FileName == "" || req.FileName == "." || req.FileName == ".." || strings.ContainsAny(req.FileName, "/\\\x00") || !hash.MatchString(req.SHA1) || !hash.MatchString(req.PreSHA1) || (req.Stage != "prepare" && req.Stage != "init" && req.Stage != "challenge" && req.Stage != "status" && req.Stage != "cancel") {
+		if req.FileSize < 1 || req.FileSize > model.PostUploadMaxSize || req.FileName == "" || req.FileName == "." || req.FileName == ".." || strings.ContainsAny(req.FileName, "/\\\x00") || !hash.MatchString(req.SHA1) || !hash.MatchString(req.PreSHA1) || (req.Stage != "prepare" && req.Stage != "init" && req.Stage != "challenge" && req.Stage != "status" && req.Stage != "resume" && req.Stage != "cancel") {
 			common.ErrorStrResp(c, "invalid 115 direct upload metadata (maximum 4 GiB)", 400)
 			return
 		}
@@ -124,7 +124,9 @@ func FsGetDirectUploadInfo(c *gin.Context) {
 	directUploadInfo, err := fs.GetDirectUploadInfo(ctx, req.Tool, path, req.FileName, req.FileSize, overwrite)
 	if err != nil {
 		if post {
-			common.ErrorStrResp(c, "115 direct upload refused; verify session, destination, permissions and file identity before retrying", 400)
+			// Surface the driver's real reason (stage + upstream code) instead
+			// of a static refusal the browser cannot act on.
+			common.ErrorStrResp(c, err.Error(), 400)
 			return
 		}
 		if !overwrite && errs.IsObjectAlreadyExists(err) {

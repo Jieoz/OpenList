@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -29,6 +30,21 @@ var postSHA1 = regexp.MustCompile(`^[A-Fa-f0-9]{40}$`)
 var postEndpoint = regexp.MustCompile(`^oss-[a-z0-9-]+\.aliyuncs\.com$`)
 var postBucket = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`)
 
+// postErr names the failing stage and preserves the upstream 115 code and
+// message so the browser shows the real reason instead of a generic refusal.
+func postErr(stage string, err error) error {
+	var sdkErr *sdk.Error
+	if errors.As(err, &sdkErr) {
+		return fmt.Errorf("115 %s: %s (code %d)", stage, sdkErr.Message, sdkErr.Code)
+	}
+	return fmt.Errorf("115 %s: %v", stage, err)
+}
+
+func postDefinite(err error) bool {
+	var sdkErr *sdk.Error
+	return errors.As(err, &sdkErr)
+}
+
 type postSession struct {
 	user                                 uint
 	storageID                            uint
@@ -39,6 +55,8 @@ type postSession struct {
 	stage                                string
 	signKey                              string
 	challenge                            []int64
+	pickCode                             string
+	resumes                              int
 }
 
 func (d *Open115) GetDirectUploadTools() []string { return []string{"115Post"} }
@@ -88,7 +106,7 @@ func (d *Open115) GetDirectUploadInfo(ctx context.Context, tool string, dir mode
 			}
 			files, err := d.List(ctx, dir, model.ListArgs{})
 			if err != nil {
-				return nil, errPostUpstream
+				return nil, postErr("list", err)
 			}
 			for _, f := range files {
 				if f.GetName() == name {
@@ -122,7 +140,7 @@ func (d *Open115) GetDirectUploadInfo(ctx context.Context, tool string, dir mode
 		s.stage = "confirming"
 		files, err := d.List(ctx, dir, model.ListArgs{})
 		if err != nil {
-			return nil, errPostUpstream
+			return nil, postErr("list", err)
 		}
 		for _, f := range files {
 			if f.GetName() == name {
@@ -130,10 +148,17 @@ func (d *Open115) GetDirectUploadInfo(ctx context.Context, tool string, dir mode
 			}
 		}
 		if err := d.WaitLimit(ctx); err != nil {
-			return nil, errPostUpstream
+			return nil, postErr("rate limit", err)
 		}
 		resp, err := d.client.UploadInit(ctx, &sdk.UploadInitReq{FileName: name, FileSize: size, Target: s.dir, FileID: s.sha1, PreID: s.pre})
 		if err != nil {
+			if postDefinite(err) {
+				// 115 answered with a definite business error: nothing was
+				// created upstream, so surface the real reason instead of
+				// reconciling an upload that cannot exist.
+				return nil, postErr("upload init", err)
+			}
+			// Ambiguous transport failure: reconcile through the status path.
 			return d.postStatus(ctx, dir, s, req.Session)
 		}
 		return d.postInitResult(ctx, dir, s, req.Session, resp, true)
@@ -167,13 +192,61 @@ func (d *Open115) GetDirectUploadInfo(ctx context.Context, tool string, dir mode
 			return info, nil
 		}
 		if err := d.WaitLimit(ctx); err != nil {
-			return nil, errPostUpstream
+			return nil, postErr("rate limit", err)
 		}
 		resp, err := d.client.UploadInit(ctx, &sdk.UploadInitReq{FileName: s.name, FileSize: s.size, Target: s.dir, FileID: s.sha1, PreID: s.pre, SignKey: key, SignVal: strings.ToUpper(req.RangeSHA1)})
 		if err != nil {
+			if postDefinite(err) {
+				return nil, postErr("upload challenge", err)
+			}
 			return d.postStatus(ctx, dir, s, req.Session)
 		}
 		return d.postInitResult(ctx, dir, s, req.Session, resp, false)
+	case "resume":
+		if (s.stage != "upload" && s.stage != "confirming") || s.pickCode == "" {
+			return nil, errPostRequest
+		}
+		if s.resumes >= 2 {
+			return nil, errors.New("115 direct upload resume budget exhausted; retry the upload later")
+		}
+		// Consume before the external write, mirroring init: an uncertain
+		// failure must never replay resume against a new policy.
+		s.stage = "confirming"
+		if err := d.WaitLimit(ctx); err != nil {
+			return nil, postErr("rate limit", err)
+		}
+		resumeResp, err := d.client.UploadResume(ctx, &sdk.UploadResumeReq{FileSize: s.size, Target: s.dir, FileID: s.sha1, PickCode: s.pickCode})
+		if err != nil {
+			return nil, postErr("upload resume", err)
+		}
+		if resumeResp.Bucket == "" || resumeResp.Object == "" {
+			return nil, errors.New("115 upload resume: incomplete response")
+		}
+		if err := d.WaitLimit(ctx); err != nil {
+			return nil, postErr("rate limit", err)
+		}
+		token, err := d.client.UploadGetToken(ctx)
+		if err != nil {
+			return nil, postErr("upload get_token", err)
+		}
+		// Keep the reissued signature strictly inside the session reservation.
+		tokenCopy := *token
+		tokenExpiry, err := time.Parse(time.RFC3339, token.Expiration)
+		if err != nil {
+			return nil, postErr("upload get_token", err)
+		}
+		if tokenExpiry.After(s.expires) {
+			tokenCopy.Expiration = s.expires.UTC().Format(time.RFC3339)
+		}
+		info, err := postPolicy(&tokenCopy, &sdk.UploadInitResp{Bucket: resumeResp.Bucket, Object: resumeResp.Object, Callback: resumeResp.Callback}, s.size, time.Now())
+		if err != nil {
+			return nil, err
+		}
+		s.stage = "upload"
+		s.resumes++
+		info.Session = req.Session
+		info.Expires = s.expires.Unix()
+		return info, nil
 	default:
 		return nil, errPostRequest
 	}
@@ -181,28 +254,31 @@ func (d *Open115) GetDirectUploadInfo(ctx context.Context, tool string, dir mode
 
 func (d *Open115) postInitResult(ctx context.Context, dir model.Obj, s *postSession, id string, resp *sdk.UploadInitResp, allowChallenge bool) (*model.PostUploadInfo, error) {
 	if resp == nil {
-		return nil, errPostUpstream
+		return nil, errors.New("115 upload init: empty response")
+	}
+	if resp.PickCode != "" {
+		s.pickCode = resp.PickCode
 	}
 	if resp.Status == 2 {
 		return d.postStatus(ctx, dir, s, id)
 	}
 	if resp.Status == 6 || resp.Status == 7 || resp.Status == 8 {
 		if !allowChallenge || resp.SignKey == "" {
-			return nil, errPostUpstream
+			return nil, fmt.Errorf("115 upload init: challenge required but unavailable (status %d)", resp.Status)
 		}
 		parts := strings.Split(resp.SignCheck, "-")
 		if len(parts) != 2 {
-			return nil, errPostUpstream
+			return nil, errors.New("115 upload init: invalid challenge range")
 		}
 		for _, p := range parts {
 			if p == "" || strings.Trim(p, "0123456789") != "" {
-				return nil, errPostUpstream
+				return nil, errors.New("115 upload init: invalid challenge range")
 			}
 		}
 		start, e1 := strconv.ParseInt(parts[0], 10, 64)
 		end, e2 := strconv.ParseInt(parts[1], 10, 64)
 		if e1 != nil || e2 != nil || start < 0 || end < start || end >= s.size {
-			return nil, errPostUpstream
+			return nil, errors.New("115 upload init: invalid challenge range")
 		}
 		s.signKey = resp.SignKey
 		s.challenge = []int64{start, end}
@@ -210,28 +286,28 @@ func (d *Open115) postInitResult(ctx context.Context, dir model.Obj, s *postSess
 		return &model.PostUploadInfo{Stage: "challenge", Session: id, Expires: s.expires.Unix(), Range: s.challenge}, nil
 	}
 	if resp.Status != 1 {
-		return nil, errPostUpstream
+		return nil, fmt.Errorf("115 upload init rejected the request (status %d)", resp.Status)
 	}
 	if err := d.WaitLimit(ctx); err != nil {
-		return nil, errPostUpstream
+		return nil, postErr("rate limit", err)
 	}
 	token, err := d.client.UploadGetToken(ctx)
 	if err != nil {
-		return nil, errPostUpstream
+		return nil, postErr("upload get_token", err)
 	}
 	// Keep the signature strictly inside the name reservation, including a
 	// challenge submitted close to session expiry.
 	tokenCopy := *token
 	tokenExpiry, err := time.Parse(time.RFC3339, token.Expiration)
 	if err != nil {
-		return nil, errPostUpstream
+		return nil, postErr("upload get_token", err)
 	}
 	if tokenExpiry.After(s.expires) {
 		tokenCopy.Expiration = s.expires.UTC().Format(time.RFC3339)
 	}
 	info, err := postPolicy(&tokenCopy, resp, s.size, time.Now())
 	if err != nil {
-		return nil, errPostUpstream
+		return nil, err
 	}
 	s.stage = "upload"
 	info.Session = id
@@ -243,7 +319,7 @@ func (d *Open115) postStatus(ctx context.Context, dir model.Obj, s *postSession,
 	// Call the driver directly: never trust the directory cache or opaque response.
 	files, err := d.List(ctx, dir, model.ListArgs{})
 	if err != nil {
-		return nil, errPostUpstream
+		return nil, postErr("list", err)
 	}
 	info := &model.PostUploadInfo{Stage: "confirming", Session: id, Expires: s.expires.Unix()}
 	count := 0
@@ -268,31 +344,31 @@ func (d *Open115) postStatus(ctx context.Context, dir model.Obj, s *postSession,
 func postPolicy(token *sdk.UploadGetTokenResp, init *sdk.UploadInitResp, size int64, now time.Time) (*model.PostUploadInfo, error) {
 	endpoint, err := url.Parse(token.Endpoint)
 	if err != nil || endpoint.Scheme != "https" || endpoint.User != nil || endpoint.Port() != "" || endpoint.RawQuery != "" || endpoint.Fragment != "" || (endpoint.Path != "" && endpoint.Path != "/") || !postEndpoint.MatchString(endpoint.Hostname()) || !postBucket.MatchString(init.Bucket) || init.Object == "" || token.AccessKeyId == "" || token.AccessKeySecret == "" || token.SecurityToken == "" {
-		return nil, errPostRequest
+		return nil, errors.New("115 upload policy: credentials or endpoint rejected")
 	}
 	expires, err := time.Parse(time.RFC3339, token.Expiration)
 	if err != nil {
-		return nil, errPostRequest
+		return nil, errors.New("115 upload policy: token expiry rejected")
 	}
 	expires = expires.Add(-30 * time.Second)
 	if max := now.Add(5 * time.Minute); expires.After(max) {
 		expires = max
 	}
 	if !expires.After(now.Add(30 * time.Second)) {
-		return nil, errPostRequest
+		return nil, errors.New("115 upload policy: signing window too short")
 	}
 	var callback map[string]any
 	if json.Unmarshal([]byte(init.Callback.Value.Callback), &callback) != nil || callback["callbackUrl"] == nil {
-		return nil, errPostRequest
+		return nil, errors.New("115 upload policy: callback rejected")
 	}
 	fields := map[string]string{"key": init.Object, "OSSAccessKeyId": token.AccessKeyId, "x-oss-security-token": token.SecurityToken, "callback": base64.StdEncoding.EncodeToString([]byte(init.Callback.Value.Callback)), "success_action_status": "200"}
 	var vars map[string]string
 	if json.Unmarshal([]byte(init.Callback.Value.CallbackVar), &vars) != nil || len(vars) == 0 {
-		return nil, errPostRequest
+		return nil, errors.New("115 upload policy: callback vars rejected")
 	}
 	for k, v := range vars {
 		if !strings.HasPrefix(k, "x:") || len(k) < 3 {
-			return nil, errPostRequest
+			return nil, errors.New("115 upload policy: callback vars rejected")
 		}
 		fields[k] = v
 	}
@@ -302,12 +378,12 @@ func postPolicy(token *sdk.UploadGetTokenResp, init *sdk.UploadInitResp, size in
 	}
 	policy, err := json.Marshal(map[string]any{"expiration": expires.UTC().Format(time.RFC3339), "conditions": conditions})
 	if err != nil {
-		return nil, errPostRequest
+		return nil, errors.New("115 upload policy: marshal failed")
 	}
 	encoded := base64.StdEncoding.EncodeToString(policy)
 	mac := hmac.New(sha1.New, []byte(token.AccessKeySecret))
 	mac.Write([]byte(encoded))
 	fields["policy"] = encoded
 	fields["Signature"] = base64.StdEncoding.EncodeToString(mac.Sum(nil))
-	return &model.PostUploadInfo{Stage: "upload", UploadURL: "https://" + init.Bucket + "." + endpoint.Hostname() + "/", Fields: fields}, nil
+	return &model.PostUploadInfo{Stage: "upload", UploadURL: "https://" + init.Bucket + "." + endpoint.Hostname() + "/", Fields: fields, Deadline: expires.Unix()}, nil
 }
